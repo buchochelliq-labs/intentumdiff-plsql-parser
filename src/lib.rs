@@ -282,7 +282,13 @@ fn object_name(header: &str, keyword: &str) -> String {
     "(anonymous)".to_string()
 }
 
+/// The words with one space between them: `PACKAGE  BODY` is `PACKAGE BODY`.
+fn single_spaced(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn block_kind(header: &str) -> (&'static str, String) {
+    let header = &single_spaced(header);
     let upper = header.to_uppercase();
     if upper.contains("PACKAGE BODY") {
         (
@@ -450,7 +456,7 @@ impl Guest for PlsqlParser {
         if !lower.ends_with(".sql") {
             return String::new();
         }
-        let upper = content.to_uppercase();
+        let upper = single_spaced(&content).to_uppercase();
         let indicators = [
             upper.contains(":="),
             upper.contains("%TYPE"),
@@ -572,6 +578,22 @@ mod tests {
     #[test]
     fn process_impl_whitespace_returns_valid_json() {
         t::assert_valid_json(&process_impl("   \n  "), "process(whitespace)");
+    }
+
+    #[test]
+    fn space_between_keywords_does_not_change_what_a_block_is() {
+        for (one, more, kind) in [
+            ("CREATE OR REPLACE PACKAGE BODY pk AS", "CREATE OR REPLACE PACKAGE  BODY pk AS", "create_or_replace_package_body"),
+            ("CREATE OR REPLACE TYPE BODY ty AS", "CREATE OR REPLACE TYPE\tBODY  ty AS", "create_or_replace_type_body"),
+            ("CREATE OR REPLACE PACKAGE pk AS", "CREATE  OR REPLACE  PACKAGE  pk AS", "create_or_replace_package"),
+        ] {
+            let block = |header: &str| tree(&format!("{header}\nEND;\n/\n"))["children"][0].clone();
+            assert_eq!(block(one)["node_type"], kind);
+            assert_eq!(block(more)["node_type"], kind);
+            assert_eq!(block(more)["label"], block(one)["label"]);
+            let detected = PlsqlParser::detect_language("a.sql".to_string(), format!("{more}\n"));
+            assert_eq!(detected, PlsqlParser::detect_language("a.sql".to_string(), format!("{one}\n")));
+        }
     }
 
     #[test]
