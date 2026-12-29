@@ -282,7 +282,29 @@ fn object_name(header: &str, keyword: &str) -> String {
     "(anonymous)".to_string()
 }
 
+/// The words with one space between them: `PACKAGE  BODY` is `PACKAGE BODY`. Text in quotes stays
+/// as it is.
+fn single_spaced(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut quote = None;
+    for ch in text.trim().chars() {
+        if quote.is_none() && ch.is_whitespace() {
+            if !out.ends_with(' ') {
+                out.push(' ');
+            }
+            continue;
+        }
+        if matches!(ch, '\'' | '"') && quote.is_none_or(|open| open == ch) {
+            quote = if quote.is_none() { Some(ch) } else { None };
+        }
+        out.push(ch);
+    }
+    out
+}
+
 fn block_kind(header: &str) -> (&'static str, String) {
+    // The kind and the name stand before any string.
+    let header = &single_spaced(header.split('\'').next().unwrap_or(header));
     let upper = header.to_uppercase();
     if upper.contains("PACKAGE BODY") {
         (
@@ -450,7 +472,7 @@ impl Guest for PlsqlParser {
         if !lower.ends_with(".sql") {
             return String::new();
         }
-        let upper = content.to_uppercase();
+        let upper = single_spaced(&content).to_uppercase();
         let indicators = [
             upper.contains(":="),
             upper.contains("%TYPE"),
@@ -572,6 +594,37 @@ mod tests {
     #[test]
     fn process_impl_whitespace_returns_valid_json() {
         t::assert_valid_json(&process_impl("   \n  "), "process(whitespace)");
+    }
+
+    #[test]
+    fn space_between_keywords_does_not_change_what_a_block_is() {
+        for (one, more, kind) in [
+            ("CREATE OR REPLACE PACKAGE BODY pk AS", "CREATE OR REPLACE PACKAGE  BODY pk AS", "create_or_replace_package_body"),
+            ("CREATE OR REPLACE TYPE BODY ty AS", "CREATE OR REPLACE TYPE\tBODY  ty AS", "create_or_replace_type_body"),
+            ("CREATE OR REPLACE PACKAGE pk AS", "CREATE  OR REPLACE  PACKAGE  pk AS", "create_or_replace_package"),
+        ] {
+            let block = |header: &str| tree(&format!("{header}\nEND;\n/\n"))["children"][0].clone();
+            assert_eq!(block(one)["node_type"], kind);
+            assert_eq!(block(more)["node_type"], kind);
+            assert_eq!(block(more)["label"], block(one)["label"]);
+            let detected = PlsqlParser::detect_language("a.sql".to_string(), format!("{more}\n"));
+            assert_eq!(detected, PlsqlParser::detect_language("a.sql".to_string(), format!("{one}\n")));
+        }
+    }
+
+    #[test]
+    fn words_in_quotes_are_not_keywords() {
+        for header in [
+            "CREATE OR REPLACE PACKAGE pk AS PROCEDURE p(x VARCHAR2 DEFAULT 'PACKAGE  BODY');",
+            "CREATE OR REPLACE PACKAGE pk AS PROCEDURE p(x VARCHAR2 DEFAULT 'PACKAGE BODY');",
+            "CREATE OR REPLACE PACKAGE pk AS \"PACKAGE  BODY\" NUMBER;",
+        ] {
+            let block = tree(&format!("{header}\nEND;\n/\n"))["children"][0].clone();
+            assert_eq!(block["node_type"], "create_or_replace_package", "{header}");
+            assert_eq!(block["label"], "pk", "{header}");
+        }
+        let literal = "SELECT 'CREATE OR  REPLACE PACKAGE' FROM dual;\n".to_string();
+        assert_eq!(PlsqlParser::detect_language("a.sql".to_string(), literal), "");
     }
 
     #[test]
