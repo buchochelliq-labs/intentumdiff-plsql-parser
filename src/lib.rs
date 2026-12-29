@@ -40,6 +40,101 @@ fn language_info_for(ids: Vec<String>) -> Vec<LanguageInfoRecord> {
 
 struct PlsqlParser;
 
+/// The code of a script for a look at its dialect: words in upper case and single signs, one list
+/// for each line. Comments and the text of strings say nothing about it and are left out.
+/// `None` for a sign that the script is for another database: a string in `$$` (PostgreSQL,
+/// Snowflake) or a name in backticks (MySQL, BigQuery).
+fn code_lines(content: &str) -> Option<Vec<Vec<String>>> {
+    let mut lines: Vec<Vec<String>> = vec![Vec::new()];
+    let mut rest = content;
+    while let Some(c) = rest.chars().next() {
+        let after = &rest[c.len_utf8()..];
+        if rest.starts_with("--") {
+            rest = &rest[rest.find('\n').unwrap_or(rest.len())..];
+        } else if rest.starts_with("/*") || c == '\'' {
+            let (text, tail) = if c == '\'' {
+                let end = after.find('\'').unwrap_or(after.len());
+                (&after[..end], after.get(end + 1..).unwrap_or(""))
+            } else {
+                let end = rest.find("*/").unwrap_or(rest.len());
+                (&rest[..end], rest.get(end + 2..).unwrap_or(""))
+            };
+            if c == '\'' {
+                lines.last_mut()?.push("'".to_string());
+            }
+            // A line that starts inside a comment or a string does not start with code.
+            if text.contains('\n') {
+                lines.push(vec![String::new()]);
+            }
+            rest = tail;
+        } else if rest.starts_with("$$") || c == '`' {
+            return None;
+        } else if c == '\n' {
+            lines.push(Vec::new());
+            rest = after;
+        } else {
+            let is_word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '@' | '#' | '$');
+            let len = rest.find(|c| !is_word(c)).unwrap_or(rest.len()).max(c.len_utf8());
+            if !c.is_whitespace() {
+                lines.last_mut()?.push(rest[..len].to_uppercase());
+            }
+            rest = &rest[len..];
+        }
+    }
+    Some(lines)
+}
+
+/// Whether a `.sql` script is one for SQL*Plus or holds PL/SQL. Oracle's SQL alone is not a
+/// reason: the SQL parser reads it, and better.
+fn is_oracle_script(content: &str) -> bool {
+    const SETTINGS: &[&str] = &[
+        "DEFINE", "ECHO", "FEEDBACK", "HEADING", "LINESIZE", "PAGESIZE", "SERVEROUTPUT", "SQLBLANKLINES", "TERMOUT",
+        "TIMING", "TRIMSPOOL", "VERIFY",
+    ];
+    const PRAGMAS: &[&str] = &[
+        "AUTONOMOUS_TRANSACTION", "EXCEPTION_INIT", "INLINE", "RESTRICT_REFERENCES", "SERIALLY_REUSABLE", "UDF",
+    ];
+    let Some(lines) = code_lines(content) else {
+        return false;
+    };
+    let words: Vec<&str> = lines.iter().flatten().map(String::as_str).filter(|word| !word.is_empty()).collect();
+    // `RETURNS int LANGUAGE sql` is a function of PostgreSQL or Snowflake, `@a := 1` is MySQL and
+    // `DECLARE @a` is SQL Server.
+    let is_variable = |word: &&str| word.len() > 1 && word.starts_with('@') && !word.starts_with("@@");
+    let other = |pair: &[&str]| (pair[0] == "DECLARE" && is_variable(&pair[1])) || (is_variable(&pair[0]) && pair[1] == ":");
+    if words.contains(&"RETURNS") || words.windows(2).any(other) {
+        return false;
+    }
+    let is_command = |line: &Vec<String>| {
+        let word = |n: usize| line.get(n).map_or("", String::as_str);
+        match word(0) {
+            "/" => line.len() == 1,
+            "PROMPT" | "SPOOL" | "REM" => true,
+            "SET" => SETTINGS.contains(&word(1)),
+            "WHENEVER" => matches!(word(1), "SQLERROR" | "OSERROR"),
+            // `@install.sql`, `@@create_all.sql`
+            script => script.starts_with('@') && line.iter().any(|word| word == "SQL"),
+        }
+    };
+    lines.iter().any(is_command)
+        || (0..words.len()).any(|at| {
+            let next = |n: usize| words.get(at + n).copied().unwrap_or("");
+            match words[at] {
+                "PACKAGE" => at > 0 && matches!(words[at - 1], "CREATE" | "REPLACE" | "EDITIONABLE" | "NONEDITIONABLE"),
+                "TYPE" => next(1) == "BODY",
+                "PRAGMA" => PRAGMAS.contains(&next(1)),
+                "EXCEPTION" => next(1) == "WHEN",
+                "%" => matches!(next(1), "TYPE" | "ROWTYPE"),
+                ":" => next(1) == "=",
+                // `CREATE OR REPLACE PROCEDURE a (b NUMBER) IS`, and not `... AS 'text'`
+                "PROCEDURE" | "FUNCTION" | "TRIGGER" if at > 0 && words[at - 1] == "REPLACE" => {
+                    !words.contains(&"LANGUAGE") && !words.contains(&"EXECUTE")
+                }
+                _ => false,
+            }
+        })
+}
+
 #[derive(Debug, Clone)]
 struct SourceLine {
     /// 0-based source row.
@@ -472,18 +567,7 @@ impl Guest for PlsqlParser {
         if !lower.ends_with(".sql") {
             return String::new();
         }
-        let upper = single_spaced(&content).to_uppercase();
-        let indicators = [
-            upper.contains(":="),
-            upper.contains("%TYPE"),
-            upper.contains("%ROWTYPE"),
-            upper.contains("CREATE OR REPLACE PACKAGE"),
-            upper.contains("CREATE OR REPLACE PROCEDURE"),
-            upper.contains("CREATE OR REPLACE FUNCTION"),
-            upper.contains("PRAGMA "),
-            upper.contains("EXCEPTION WHEN"),
-        ];
-        if indicators.iter().any(|&b| b) {
+        if is_oracle_script(&content) {
             "plsql".to_string()
         } else {
             String::new()
@@ -576,6 +660,50 @@ mod tests {
             PlsqlParser::detect_language("test.pls".to_string(), "".to_string()),
             "plsql"
         );
+    }
+
+    fn detects(content: &str) -> bool {
+        PlsqlParser::detect_language("a.sql".to_string(), content.to_string()) == "plsql"
+    }
+
+    #[test]
+    fn a_sql_file_for_oracle_is_told_by_its_code() {
+        for content in [
+            "CREATE OR REPLACE PACKAGE  BODY a AS END;\n/\n",
+            "create or replace procedure a (b number) is begin null; end;",
+            "CREATE OR REPLACE FUNCTION a RETURN NUMBER IS b t.c%TYPE; BEGIN RETURN 1; END;",
+            "DECLARE a NUMBER := 1; BEGIN NULL; END;",
+            "CREATE TABLE a (b NUMBER)\n/\n",
+            "set define off\nINSERT INTO a VALUES ('&');",
+            "PROMPT Installing\n@@create_a.sql\n",
+            "whenever sqlerror exit failure rollback",
+        ] {
+            assert!(detects(content), "{content}");
+        }
+    }
+
+    #[test]
+    fn a_sql_file_for_another_database_is_not() {
+        for content in [
+            // The SQL parser reads this.
+            "CREATE TABLE a (b VARCHAR2(10) DEFAULT 'x'); SELECT 4 / 2 FROM dual;",
+            // PostgreSQL
+            "CREATE OR REPLACE FUNCTION a() RETURNS int AS $$\nDECLARE b c%TYPE;\nBEGIN b := 1; END;\n$$ LANGUAGE plpgsql;",
+            "CREATE OR REPLACE FUNCTION a(int) RETURNS int AS 'SELECT 1' LANGUAGE sql;",
+            // Databricks
+            "CREATE OR REPLACE FUNCTION a(b INT) RETURNS INT RETURN b + 1;",
+            // SQL Server
+            "DECLARE @a int; SELECT 1;\nGO\n",
+            // MySQL
+            "SET @a := 1;",
+            // SQLite
+            "PRAGMA foreign_keys = ON;",
+            // Only in a comment or a string.
+            "/* a := 1\n/\n*/ SELECT 'b := 1\n/\n';",
+            "",
+        ] {
+            assert!(!detects(content), "{content}");
+        }
     }
 
     #[test]
